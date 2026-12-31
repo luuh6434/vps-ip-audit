@@ -5,7 +5,7 @@
 # ==============================================================================
 set -u
 
-VERSION="1.1.0"
+VERSION="1.2.0"
 
 # Disable ANSI colors when stdout is not a TTY or NO_COLOR is set
 if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
@@ -32,6 +32,17 @@ CURL_PROXY=()
 CHECKPLACE_PROXY=()
 FAIL_REASONS=()
 WARN_REASONS=()
+TMP_REPORT=""
+CP_PID=""
+
+cleanup() {
+  if [ -n "$CP_PID" ] && kill -0 "$CP_PID" 2>/dev/null; then
+    kill "$CP_PID" 2>/dev/null || true
+    wait "$CP_PID" 2>/dev/null || true
+  fi
+  [ -n "$TMP_REPORT" ] && rm -f "$TMP_REPORT" 2>/dev/null || true
+}
+trap cleanup EXIT INT TERM
 
 usage() {
   cat <<'EOF'
@@ -268,9 +279,21 @@ print_title "四、多库纯净度 + 400+黑名单 + 流媒体全套检测 (IPQu
 if [ "$FAST_MODE" -eq 1 ]; then
   echo -e "  ${YELLOW}已启用 --fast，跳过 IPQuality 全库扫描${RESET}"
 else
-  # 直接调用 IPQuality 入口 (IP.Check.Place)：原生支持 -4 / -x / -y；
-  # Check.Place 总入口的 -I 不保证透传 -x 等参数
-  CP_ARGS=(-y)
+  # 直接调用 IPQuality 入口 (IP.Check.Place)：原生支持 -4 / -x / -y / -p / -o；
+  # 静默执行（丢弃过程广告与刷屏），仅展示进度条，完成后打印最终报告
+  TMP_BASE=$(mktemp /tmp/ipq_report_XXXXXX)
+  if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+    TMP_REPORT="${TMP_BASE}.ansi"
+  else
+    TMP_REPORT="${TMP_BASE}.txt"
+  fi
+  rm -f "$TMP_BASE"
+
+  if [ "$(id -u)" -eq 0 ]; then
+    CP_ARGS=(-y -p -o "$TMP_REPORT")
+  else
+    CP_ARGS=(-n -p -o "$TMP_REPORT")
+  fi
   if [ "$IPV4_ONLY" -eq 1 ] || [ -n "$PROXY" ]; then
     CP_ARGS+=(-4)
   fi
@@ -285,7 +308,46 @@ else
     echo -e "  ${RED}下载 IP.Check.Place 失败，跳过此项${RESET}"
     WARN_REASONS+=("IP.Check.Place 下载失败，未完成多库纯净度扫描")
   else
-    bash <(printf '%s\n' "$CP_SCRIPT") "${CP_ARGS[@]}" ${CHECKPLACE_PROXY[@]+"${CHECKPLACE_PROXY[@]}"}
+    bash <(printf '%s\n' "$CP_SCRIPT") "${CP_ARGS[@]}" ${CHECKPLACE_PROXY[@]+"${CHECKPLACE_PROXY[@]}"} </dev/null >/dev/null 2>&1 &
+    CP_PID=$!
+
+    if [ -t 1 ]; then
+      BARS=(
+        "[===>          ]"
+        "[  ===>        ]"
+        "[    ===>      ]"
+        "[      ===>    ]"
+        "[        ===>  ]"
+        "[          ===>]"
+        "[        <===  ]"
+        "[      <===    ]"
+        "[    <===      ]"
+        "[  <===        ]"
+      )
+      ELAPSED=0
+      IDX=0
+      while kill -0 "$CP_PID" 2>/dev/null; do
+        printf "\r  %s 正在后台扫描多库纯净度与 400+ 黑名单... (%ds) " "${BARS[$IDX]}" "$ELAPSED"
+        IDX=$(( (IDX + 1) % ${#BARS[@]} ))
+        ELAPSED=$(( ELAPSED + 1 ))
+        sleep 1
+      done
+      printf "\r\033[K"
+    else
+      echo "  正在后台扫描多库纯净度与 400+ 黑名单，请稍候..."
+    fi
+
+    wait "$CP_PID" 2>/dev/null || true
+    CP_PID=""
+
+    if [ -s "$TMP_REPORT" ]; then
+      cat "$TMP_REPORT"
+    else
+      echo -e "  ${RED}IPQuality 未能生成报告文件，请检查网络或代理状态${RESET}"
+      WARN_REASONS+=("IPQuality 扫描未生成报告")
+    fi
+    rm -f "$TMP_REPORT" 2>/dev/null || true
+    TMP_REPORT=""
   fi
 fi
 
