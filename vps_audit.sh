@@ -5,7 +5,7 @@
 # ==============================================================================
 set -u
 
-VERSION="1.0.0"
+VERSION="1.1.0"
 
 # Disable ANSI colors when stdout is not a TTY or NO_COLOR is set
 if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
@@ -41,11 +41,14 @@ VPS IP 可用性、纯净度与 Google 防送中检测脚本
   vps_audit.sh [选项]
 
 选项:
-  --fast           快速模式（约10秒，跳过 Check.Place 全库及400+黑名单扫描）
+  --fast           快速模式（约10秒，跳过 IPQuality 全库及400+黑名单扫描）
   -4, --ipv4-only  仅检测 IPv4（跳过 IPv6 探测）
-  -x, --proxy URL  通过指定代理测试（例: http://127.0.0.1:7890 或 socks5://127.0.0.1:1080）
+  -x, --proxy URL  通过指定代理测试（例: http://127.0.0.1:7890；完整模式建议使用 http 代理）
   -v, --version    显示版本号
   -h, --help       显示帮助信息
+
+退出码:
+  0 通过 | 1 不通过 | 2 参数或依赖错误
 
 示例:
   ./vps_audit.sh
@@ -67,7 +70,7 @@ while [ $# -gt 0 ]; do
     -x|--proxy)
       if [ $# -lt 2 ] || [ -z "${2:-}" ]; then
         echo "错误: $1 需要指定代理地址，例如 -x http://127.0.0.1:7890" >&2
-        exit 1
+        exit 2
       fi
       PROXY="$2"
       shift 2
@@ -82,7 +85,7 @@ while [ $# -gt 0 ]; do
       ;;
     *)
       echo "错误: 未知参数 '$1'，使用 -h 查看帮助" >&2
-      exit 1
+      exit 2
       ;;
   esac
 done
@@ -90,7 +93,7 @@ done
 for cmd in curl grep awk cut tr; do
   if ! command -v "$cmd" >/dev/null 2>&1; then
     echo "错误: 缺少必要命令 '$cmd'，请先安装后重试。" >&2
-    exit 1
+    exit 2
   fi
 done
 
@@ -112,9 +115,10 @@ is_utc8_region() {
   esac
 }
 
+# Gemini 官方不支持的典型地区；ZZ 为 Google 内部“未知/受限”标记（送中常见表现）
 is_google_ai_blocked_country() {
   case "${1:-}" in
-    ""|ZZ|CN|HK|MO|RU|BY|KP|IR|SY|CU) return 0 ;;
+    ZZ|CN|HK|MO|RU|BY|KP|IR|SY|CU) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -124,7 +128,8 @@ check_google_stack() {
   local LABEL="$2"
   local EXPECTED_COUNTRY="${3:-}"
   local HTML
-  HTML=$(curl "$PROTO" ${CURL_PROXY[@]+"${CURL_PROXY[@]}"} -sL --max-time 10 -A "$UA" -H "Accept-Language: en-US,en;q=0.9" "https://gemini.google.com/app" 2>/dev/null || true)
+  # SOCS/CONSENT cookie 用于跳过欧盟等地区的 consent.google.com 同意页，否则拿不到判定数据
+  HTML=$(curl "$PROTO" ${CURL_PROXY[@]+"${CURL_PROXY[@]}"} -sL --max-time 10 -A "$UA" -H "Accept-Language: en-US,en;q=0.9" -b "SOCS=CAI; CONSENT=YES+" "https://gemini.google.com/app" 2>/dev/null || true)
 
   if [ -z "$HTML" ]; then
     echo -e "  [$LABEL] ${RED}无法连接 gemini.google.com${RESET}"
@@ -140,22 +145,33 @@ check_google_stack() {
 
   echo "  [$LABEL] Google 判定国家 (vXmutd) : ${G_COUNTRY:-未知}"
   echo "  [$LABEL] Google 判定时区 (rtQCxc) : ${G_TZ:-未知}  (480=美西, 300=美东, -540=日韩, -480=东八区)"
-  echo "  [$LABEL] Gemini 可用开关          : DzwJrb=${G_ALLOW1:-?} / nGHF0e=${G_ALLOW2:-?}"
+  echo "  [$LABEL] 辅助标志 (仅参考)        : DzwJrb=${G_ALLOW1:-?} / nGHF0e=${G_ALLOW2:-?}"
+
+  # 字段均为 Google 前端混淆键名，会随版本变化；全部缺失时不能武断判失败
+  if [ -z "$G_COUNTRY" ] && [ -z "$G_TZ" ]; then
+    echo -e "  [$LABEL] 判定结果 : ${YELLOW}[无法判定] 未解析到 Google 判定字段（页面结构可能已更新），请以浏览器实测为准${RESET}"
+    WARN_REASONS+=("[$LABEL] 未能解析 Google 地区字段，脚本判定规则可能需要更新")
+    return
+  fi
 
   local TZ_MISMATCH=0
   if [ "$G_TZ" = "-480" ] && [ -n "$EXPECTED_COUNTRY" ] && ! is_utc8_region "$EXPECTED_COUNTRY"; then
     TZ_MISMATCH=1
   fi
 
-  if { [ "$G_ALLOW2" = "true" ] || [ "$G_ALLOW1" = "true" ]; } && ! is_google_ai_blocked_country "$G_COUNTRY" && [ "$TZ_MISMATCH" -eq 0 ]; then
-    echo -e "  [$LABEL] 判定结果 : ${GREEN}[通过] 未被 Google 送中，Gemini / Antigravity 可用${RESET}"
-  else
+  # 主判据：Google 判定国家 + 时区是否与 IP 归属矛盾；DzwJrb 会随实验分组波动，不作为判据
+  if is_google_ai_blocked_country "$G_COUNTRY" || [ "$TZ_MISMATCH" -eq 1 ]; then
     echo -e "  [$LABEL] 判定结果 : ${RED}[失败] 已被 Google 送中或位于不支持地区！${RESET}"
     if [ "$PROTO" = "-4" ]; then
-      FAIL_REASONS+=("IPv4 已被 Google 送中或地区受限 (国家=${G_COUNTRY:-?}, 时区=${G_TZ:-?}, nGHF0e=${G_ALLOW2:-?})")
+      FAIL_REASONS+=("IPv4 已被 Google 送中或地区受限 (国家=${G_COUNTRY:-?}, 时区=${G_TZ:-?})")
     else
       WARN_REASONS+=("IPv6 已被 Google 送中或地区受限（代理出站建议禁用或避开 IPv6）")
     fi
+  elif [ "$G_ALLOW2" = "false" ]; then
+    echo -e "  [$LABEL] 判定结果 : ${YELLOW}[存疑] 国家/时区正常，但辅助标志 nGHF0e=false，建议浏览器实测 Gemini${RESET}"
+    WARN_REASONS+=("[$LABEL] Google 辅助标志异常 (nGHF0e=false)，建议浏览器实测 Gemini")
+  else
+    echo -e "  [$LABEL] 判定结果 : ${GREEN}[通过] 未被 Google 送中，Gemini / Antigravity 可用${RESET}"
   fi
 }
 
@@ -181,6 +197,10 @@ if [ -z "$PROXY" ] && [ "$IPV4_ONLY" -eq 0 ]; then
 fi
 
 echo "  IPv4 地址  : ${IPV4:-获取失败}"
+if [ -z "$IPV4" ]; then
+  echo -e "\n${RED}${BOLD}错误: 无法通过 IPv4${PROXY:+ (代理 $PROXY)} 访问外网，请检查网络或代理后重试。${RESET}" >&2
+  exit 2
+fi
 echo "  归属地区   : ${COUNTRY:-?} / ${CITY:-?} (${TZ:-?})"
 echo "  ASN / 组织 : ${ORG:-?}"
 echo "  ISP 名称   : ${ISP_NAME:-?}"
@@ -199,14 +219,17 @@ if [ -n "$IPV6" ]; then
 fi
 
 YT_GL=$(curl -4 ${CURL_PROXY[@]+"${CURL_PROXY[@]}"} -s --max-time 8 -A "$UA" "https://www.youtube.com/" 2>/dev/null | grep -oE '"GL":"[A-Z]{2}"' | cut -d'"' -f4 | head -n 1 || true)
-AISTUDIO_LOC=$(curl -4 ${CURL_PROXY[@]+"${CURL_PROXY[@]}"} -sI --max-time 8 -A "$UA" "https://aistudio.google.com/" 2>/dev/null | grep -i '^location:' | awk '{print $2}' | tr -d '\r' | head -n 1 || true)
+AISTUDIO_HDR=$(curl -4 ${CURL_PROXY[@]+"${CURL_PROXY[@]}"} -sI --max-time 8 -A "$UA" "https://aistudio.google.com/" 2>/dev/null || true)
+AISTUDIO_LOC=$(echo "$AISTUDIO_HDR" | grep -i '^location:' | awk '{print $2}' | tr -d '\r' | head -n 1 || true)
 AGY_CODE=$(curl -4 ${CURL_PROXY[@]+"${CURL_PROXY[@]}"} -s -o /dev/null -w "%{http_code}" --max-time 8 -A "$UA" "https://antigravity.google/" 2>/dev/null || true)
 
 echo ""
 echo "  YouTube 识别地区  : ${YT_GL:-获取失败}"
 echo "  Antigravity 连通  : HTTP ${AGY_CODE:-超时}"
 echo "  AI Studio 跳转    : ${AISTUDIO_LOC:-无跳转}"
-if echo "$AISTUDIO_LOC" | grep -qiE 'available-regions|unsupported'; then
+if [ -z "$AISTUDIO_HDR" ]; then
+  echo -e "  AI Studio 状态    : ${YELLOW}[未知] 连接失败${RESET}"
+elif echo "$AISTUDIO_LOC" | grep -qiE 'available-regions|unsupported'; then
   echo -e "  AI Studio 状态    : ${RED}[受限] 跳转到了地区限制页${RESET}"
   FAIL_REASONS+=("Google AI Studio 地区受限")
 else
@@ -224,6 +247,9 @@ GROK_CODE=$(curl -4 ${CURL_PROXY[@]+"${CURL_PROXY[@]}"} -s -o /dev/null -w "%{ht
 
 if [ "$OAI_API_CODE" = "401" ]; then
   echo -e "  OpenAI API  : ${GREEN}[正常] HTTP 401 (接口可达，未封 IP/地区)${RESET}"
+elif [ -z "$OAI_API_CODE" ] || [ "$OAI_API_CODE" = "000" ]; then
+  echo -e "  OpenAI API  : ${YELLOW}[未知] 连接失败/超时${RESET}"
+  WARN_REASONS+=("OpenAI API 连接失败（网络问题，非地区判定）")
 else
   echo -e "  OpenAI API  : ${RED}[异常] HTTP ${OAI_API_CODE:-超时} (403通常为地区/IP拦截)${RESET}"
   FAIL_REASONS+=("OpenAI API 异常 (HTTP ${OAI_API_CODE:-超时})")
@@ -238,13 +264,29 @@ else
 fi
 echo "  Grok Web    : HTTP ${GROK_CODE:-超时}"
 
-print_title "四、多库纯净度 + 400+黑名单 + 流媒体全套检测 (Check.Place)"
+print_title "四、多库纯净度 + 400+黑名单 + 流媒体全套检测 (IPQuality)"
 if [ "$FAST_MODE" -eq 1 ]; then
-  echo -e "  ${YELLOW}已启用 --fast，跳过 Check.Place 全库扫描${RESET}"
+  echo -e "  ${YELLOW}已启用 --fast，跳过 IPQuality 全库扫描${RESET}"
 else
-  CP_ARGS=(-I)
-  [ "$IPV4_ONLY" -eq 1 ] && CP_ARGS+=(-4)
-  bash <(curl -sL https://Check.Place) "${CP_ARGS[@]}" ${CHECKPLACE_PROXY[@]+"${CHECKPLACE_PROXY[@]}"}
+  # 直接调用 IPQuality 入口 (IP.Check.Place)：原生支持 -4 / -x / -y；
+  # Check.Place 总入口的 -I 不保证透传 -x 等参数
+  CP_ARGS=(-y)
+  if [ "$IPV4_ONLY" -eq 1 ] || [ -n "$PROXY" ]; then
+    CP_ARGS+=(-4)
+  fi
+  if [ -n "$PROXY" ]; then
+    case "$PROXY" in
+      http://*|https://*) ;;
+      *) echo -e "  ${YELLOW}提示: IPQuality 官方仅声明支持 http 代理，非 http 代理结果可能不准确${RESET}" ;;
+    esac
+  fi
+  CP_SCRIPT=$(curl ${CURL_PROXY[@]+"${CURL_PROXY[@]}"} -sL --max-time 20 https://IP.Check.Place 2>/dev/null || true)
+  if [ -z "$CP_SCRIPT" ]; then
+    echo -e "  ${RED}下载 IP.Check.Place 失败，跳过此项${RESET}"
+    WARN_REASONS+=("IP.Check.Place 下载失败，未完成多库纯净度扫描")
+  else
+    bash <(printf '%s\n' "$CP_SCRIPT") "${CP_ARGS[@]}" ${CHECKPLACE_PROXY[@]+"${CHECKPLACE_PROXY[@]}"}
+  fi
 fi
 
 print_title "五、最终新机验收结论"
@@ -264,3 +306,6 @@ if [ ${#WARN_REASONS[@]} -gt 0 ]; then
   done
 fi
 echo ""
+
+# 退出码：0=通过，1=不通过（便于在自动化/批量验机中使用）
+[ ${#FAIL_REASONS[@]} -eq 0 ] && exit 0 || exit 1
